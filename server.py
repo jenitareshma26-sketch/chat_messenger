@@ -1,10 +1,18 @@
 import argparse
 import json
+import logging
 import socket
 import threading
 from typing import Any
 
 from database import ChatDatabase
+
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+logger = logging.getLogger("chat-server")
 
 
 class ClientSession:
@@ -17,11 +25,16 @@ class ClientSession:
         self.user: dict[str, Any] | None = None
         self.alive = True
 
-    def send(self, event: str, payload: dict[str, Any]) -> None:
+    def send(self, event: str, payload: dict[str, Any]) -> bool:
         message = {"event": event, "data": payload}
         raw = json.dumps(message, ensure_ascii=False) + "\n"
         with self.send_lock:
-            self.sock.sendall(raw.encode("utf-8"))
+            try:
+                self.sock.sendall(raw.encode("utf-8"))
+                return True
+            except OSError:
+                self.alive = False
+                return False
 
     def close(self) -> None:
         if not self.alive:
@@ -51,16 +64,20 @@ class ChatServer:
         self.server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.server_sock.bind((self.host, self.port))
         self.server_sock.listen(128)
-        print(f"Chat server listening on {self.host}:{self.port}")
+        logger.info("Chat server listening on %s:%s", self.host, self.port)
 
         while True:
-            client_sock, addr = self.server_sock.accept()
-            session = ClientSession(client_sock, addr, self)
-            thread = threading.Thread(target=self._handle_client, args=(session,), daemon=True)
-            thread.start()
+            try:
+                client_sock, addr = self.server_sock.accept()
+                session = ClientSession(client_sock, addr, self)
+                thread = threading.Thread(target=self._handle_client, args=(session,), daemon=True)
+                thread.start()
+            except OSError as exc:
+                # Keep server alive even if accept() has intermittent socket failures.
+                logger.exception("Accept loop error: %s", exc)
 
     def _handle_client(self, session: ClientSession) -> None:
-        print(f"Client connected from {session.address}")
+        logger.info("Client connected from %s", session.address)
         try:
             while session.alive:
                 line = session.file.readline()
@@ -82,6 +99,8 @@ class ChatServer:
                 if session.user is None:
                     session.send("auth_error", {"message": "Authenticate first."})
                     continue
+
+                logger.info("Event '%s' from user_id=%s", event, session.user.get("id"))
 
                 self._route_authenticated_event(session, event, data)
         except (ConnectionResetError, OSError):
@@ -252,6 +271,7 @@ class ChatServer:
             return
 
         stored = self.db.save_message(sender_id, receiver_id, content)
+        logger.info("Message %s -> %s: %s", sender_id, receiver_id, content[:80])
         envelope = {
             "message": stored,
         }
@@ -275,6 +295,7 @@ class ChatServer:
         target = self._get_online_session(target_id)
         if target:
             target.send("typing", {"from_user_id": from_user_id, "is_typing": is_typing})
+            logger.info("Typing relay %s -> %s (%s)", from_user_id, target_id, is_typing)
 
     def _logout(self, session: ClientSession) -> None:
         user_id = int(session.user["id"]) if session.user else 0
@@ -294,7 +315,7 @@ class ChatServer:
                     self._broadcast_presence(user_id, False)
 
         session.close()
-        print(f"Client disconnected from {session.address}")
+        logger.info("Client disconnected from %s", session.address)
 
     def _broadcast_presence(self, user_id: int, is_online: bool) -> None:
         payload = {
@@ -323,7 +344,7 @@ class ChatServer:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="WhatsApp-like Python chat server")
-    parser.add_argument("--host", default="127.0.0.1", help="Server host")
+    parser.add_argument("--host", default="0.0.0.0", help="Server host")
     parser.add_argument("--port", type=int, default=5555, help="Server port")
     parser.add_argument("--db", default="chat_app.db", help="SQLite database path")
     args = parser.parse_args()

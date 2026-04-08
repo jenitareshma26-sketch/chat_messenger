@@ -13,7 +13,12 @@ env/
 *.db
 *.db-shm
 *.db-wal
-*.json
+session*.json
+run_session*.json
+live_session*.json
+live_now_session*.json
+*_session*.json
+!config.json
 
 # Archives
 *.rar

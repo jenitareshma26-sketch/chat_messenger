@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import json
-import os
 import tkinter as tk
 from datetime import datetime
 from tkinter import messagebox
@@ -79,6 +77,7 @@ class ChatUI(tk.Tk):
         super().__init__()
         self.client = client
         self.client.on_disconnect = self._on_disconnected
+        self.client.on_connection_change = self._on_connection_change
 
         self.title("PyWhats - Desktop Chat")
         self.geometry("1180x760")
@@ -96,6 +95,7 @@ class ChatUI(tk.Tk):
         self.search_after_id: str | None = None
 
         self._build_auth_screen()
+        self.after(200, self._auto_connect_from_config)
 
         self.after(100, self._poll_network_events)
 
@@ -104,8 +104,8 @@ class ChatUI(tk.Tk):
         self.auth_frame = tk.Frame(self, bg=self.theme["window_bg"])
         self.auth_frame.pack(fill="both", expand=True)
 
-        panel = tk.Frame(self.auth_frame, bg="#FFFFFF", padx=28, pady=28)
-        panel.place(relx=0.5, rely=0.5, anchor="center", width=460, height=500)
+        panel = tk.Frame(self.auth_frame, bg="#FFFFFF", padx=28, pady=22)
+        panel.place(relx=0.5, rely=0.5, anchor="center", width=500, height=620)
 
         title = tk.Label(
             panel,
@@ -124,6 +124,71 @@ class ChatUI(tk.Tk):
             font=("Segoe UI", 11),
         )
         subtitle.pack(pady=(0, 16))
+
+        server_wrap = tk.Frame(panel, bg="#F7F9FA", padx=10, pady=10)
+        server_wrap.pack(fill="x", pady=(0, 14))
+
+        tk.Label(
+            server_wrap,
+            text="Server Connection",
+            bg="#F7F9FA",
+            fg="#203237",
+            font=("Segoe UI Semibold", 10),
+            anchor="w",
+        ).pack(fill="x")
+
+        host_port_row = tk.Frame(server_wrap, bg="#F7F9FA")
+        host_port_row.pack(fill="x", pady=(6, 0))
+
+        self.server_host_var = tk.StringVar(value=self.client.host)
+        self.server_port_var = tk.StringVar(value=str(self.client.port))
+        self.connection_status_var = tk.StringVar(value="Disconnected")
+
+        self.server_host_entry = tk.Entry(
+            host_port_row,
+            textvariable=self.server_host_var,
+            bg="#FFFFFF",
+            fg="#1E1E1E",
+            relief="solid",
+            bd=1,
+            font=("Segoe UI", 10),
+        )
+        self.server_host_entry.pack(side="left", fill="x", expand=True, ipady=6)
+
+        self.server_port_entry = tk.Entry(
+            host_port_row,
+            textvariable=self.server_port_var,
+            width=9,
+            bg="#FFFFFF",
+            fg="#1E1E1E",
+            relief="solid",
+            bd=1,
+            font=("Segoe UI", 10),
+        )
+        self.server_port_entry.pack(side="left", padx=(8, 0), ipady=6)
+
+        self.connect_btn = tk.Button(
+            server_wrap,
+            text="Connect",
+            bg="#128C7E",
+            fg="#FFFFFF",
+            activebackground="#0F7A6D",
+            activeforeground="#FFFFFF",
+            relief="flat",
+            font=("Segoe UI", 9, "bold"),
+            command=self._connect_to_server,
+        )
+        self.connect_btn.pack(anchor="e", pady=(8, 4), ipadx=10, ipady=4)
+
+        self.connection_status_label = tk.Label(
+            server_wrap,
+            textvariable=self.connection_status_var,
+            bg="#F7F9FA",
+            fg="#C0392B",
+            font=("Segoe UI", 9),
+            anchor="w",
+        )
+        self.connection_status_label.pack(fill="x")
 
         tab_row = tk.Frame(panel, bg="#FFFFFF")
         tab_row.pack(fill="x", pady=(0, 18))
@@ -200,6 +265,7 @@ class ChatUI(tk.Tk):
             relief="flat",
             font=("Segoe UI", 11, "bold"),
             command=self._submit_auth,
+            state="disabled",
         )
         self.auth_btn.pack(fill="x", ipady=10)
 
@@ -237,6 +303,10 @@ class ChatUI(tk.Tk):
         self.auth_status_var.set("")
 
     def _submit_auth(self) -> None:
+        if not self.client.connected:
+            self.auth_status_var.set("Connect to server first.")
+            return
+
         username = self.username_var.get().strip()
         password = self.password_var.get().strip()
         remember = self.remember_var.get()
@@ -254,6 +324,45 @@ class ChatUI(tk.Tk):
             self.client.signup(username, password, display_name, remember)
         else:
             self.client.login(username, password, remember)
+
+    def _auto_connect_from_config(self) -> None:
+        self._connect_to_server(silent=True)
+
+    def _connect_to_server(self, silent: bool = False) -> None:
+        host = self.server_host_var.get().strip()
+        port_raw = self.server_port_var.get().strip()
+
+        if not host:
+            self.connection_status_var.set("Disconnected (host required)")
+            self.connection_status_label.configure(fg="#C0392B")
+            return
+
+        try:
+            port = int(port_raw)
+        except ValueError:
+            self.connection_status_var.set("Disconnected (invalid port)")
+            self.connection_status_label.configure(fg="#C0392B")
+            return
+
+        ok, detail = self.client.connect(host=host, port=port)
+        if ok:
+            self.client.save_config(host, port)
+            self.client.try_resume_session()
+            if not silent:
+                self.auth_status_var.set("Connected. You can login now.")
+        elif not silent:
+            self.auth_status_var.set(detail)
+
+    def _on_connection_change(self, connected: bool, detail: str) -> None:
+        def _apply() -> None:
+            self.connection_status_var.set(detail if detail else ("Connected" if connected else "Disconnected"))
+            self.connection_status_label.configure(fg="#1A7F37" if connected else "#C0392B")
+            if hasattr(self, "auth_btn"):
+                self.auth_btn.configure(state="normal" if connected else "disabled")
+            if hasattr(self, "msg_entry"):
+                self.msg_entry.configure(state="normal" if connected else "disabled")
+
+        self.after(0, _apply)
 
     def _build_chat_screen(self) -> None:
         self.auth_frame.destroy()
@@ -967,8 +1076,12 @@ class ChatUI(tk.Tk):
             return ""
 
     def _on_disconnected(self) -> None:
-        messagebox.showerror("Disconnected", "Lost connection to server.")
-        self.destroy()
+        def _notify() -> None:
+            if hasattr(self, "chat_status_var") and self.user:
+                self.chat_status_var.set("Disconnected")
+            messagebox.showerror("Disconnected", "Lost connection to server.")
+
+        self.after(0, _notify)
 
     def run(self) -> None:
         self.protocol("WM_DELETE_WINDOW", self._on_window_close)

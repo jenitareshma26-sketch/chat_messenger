@@ -12,9 +12,17 @@ from ui import ChatUI
 
 
 class ChatClient:
-    def __init__(self, host: str, port: int, session_file: str = "session.json") -> None:
-        self.host = host
-        self.port = port
+    def __init__(
+        self,
+        host: str | None = None,
+        port: int | None = None,
+        session_file: str = "session.json",
+        config_file: str = "config.json",
+    ) -> None:
+        self.config_file = Path(config_file)
+        config_host, config_port = self.load_config()
+        self.host = host or config_host
+        self.port = port or config_port
         self.session_file = Path(session_file)
 
         self.sock: socket.socket | None = None
@@ -25,16 +33,59 @@ class ChatClient:
         self.running = False
         self.connected = False
         self.on_disconnect = None
+        self.on_connection_change = None
 
-    def connect(self) -> None:
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.connect((self.host, self.port))
-        self.recv_file = self.sock.makefile("r", encoding="utf-8", newline="\n")
+    def load_config(self) -> tuple[str, int]:
+        default_host = "127.0.0.1"
+        default_port = 5555
+        if not self.config_file.exists():
+            return default_host, default_port
+
+        try:
+            data = json.loads(self.config_file.read_text(encoding="utf-8"))
+            host = str(data.get("host", default_host)).strip() or default_host
+            port = int(data.get("port", default_port))
+            return host, port
+        except (json.JSONDecodeError, OSError, ValueError, TypeError):
+            return default_host, default_port
+
+    def save_config(self, host: str, port: int) -> None:
+        payload = {"host": host, "port": port}
+        self.config_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    def connect(self, host: str | None = None, port: int | None = None, timeout: float = 6.0) -> tuple[bool, str]:
+        if host:
+            self.host = host.strip()
+        if port is not None:
+            self.port = port
+
+        self.close()
+
+        try:
+            self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.sock.settimeout(timeout)
+            self.sock.connect((self.host, self.port))
+            self.sock.settimeout(None)
+            self.recv_file = self.sock.makefile("r", encoding="utf-8", newline="\n")
+        except OSError as exc:
+            self.connected = False
+            self.running = False
+            self.sock = None
+            self.recv_file = None
+            self._notify_connection_change(False, f"Disconnected ({exc})")
+            return False, f"Connection failed: {exc}"
+
         self.running = True
         self.connected = True
+        self._notify_connection_change(True, f"Connected to {self.host}:{self.port}")
 
         self.listener_thread = threading.Thread(target=self._listen_loop, daemon=True)
         self.listener_thread.start()
+        return True, "Connected"
+
+    def _notify_connection_change(self, connected: bool, reason: str) -> None:
+        if self.on_connection_change:
+            self.on_connection_change(connected, reason)
 
     def _listen_loop(self) -> None:
         try:
@@ -52,6 +103,7 @@ class ChatClient:
         finally:
             self.connected = False
             self.running = False
+            self._notify_connection_change(False, "Disconnected")
             if self.on_disconnect:
                 self.on_disconnect()
 
@@ -94,6 +146,8 @@ class ChatClient:
         )
 
     def try_resume_session(self) -> None:
+        if not self.connected:
+            return
         token = self.load_session_token()
         if token:
             self.send("resume_session", {"token": token})
@@ -137,6 +191,7 @@ class ChatClient:
         self.send("logout", {})
 
     def close(self) -> None:
+        was_connected = self.connected
         self.running = False
         self.connected = False
         if self.recv_file:
@@ -151,20 +206,26 @@ class ChatClient:
             except OSError:
                 pass
             self.sock = None
+        if was_connected:
+            self._notify_connection_change(False, "Disconnected")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="WhatsApp-like Python chat client")
-    parser.add_argument("--host", default="127.0.0.1", help="Server host")
-    parser.add_argument("--port", type=int, default=5555, help="Server port")
+    parser.add_argument("--host", default=None, help="Server host")
+    parser.add_argument("--port", type=int, default=None, help="Server port")
     parser.add_argument("--session", default="session.json", help="Local session token file")
+    parser.add_argument("--config", default="config.json", help="Client host/port config file")
     args = parser.parse_args()
 
-    client = ChatClient(host=args.host, port=args.port, session_file=args.session)
-    client.connect()
+    client = ChatClient(
+        host=args.host,
+        port=args.port,
+        session_file=args.session,
+        config_file=args.config,
+    )
 
     ui = ChatUI(client)
-    ui.after(300, client.try_resume_session)
     ui.run()
 
 
